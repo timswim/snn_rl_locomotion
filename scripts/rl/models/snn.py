@@ -11,6 +11,12 @@ from norse.torch.module.leaky_integrator import LILinearCell
 from norse.torch.module.lif import LIFCell
 from norse.torch.module.sequential import SequentialState
 
+from .population import (
+    PopulationDecoder,
+    PopulationLIFEncoder,
+    build_snn_sequential_pop_out,
+)
+
 
 def make_lif_params(alpha, lif_v_th):
     """
@@ -97,6 +103,8 @@ class ActorCritic(nn.Module):
         std=0.0,
         lif_v_th=0.4,
         dt=0.01,
+        in_pop_size=0,
+        out_pop_size=0,
     ):
         """
         Параметры:
@@ -107,22 +115,57 @@ class ActorCritic(nn.Module):
             std: начальное значение ``log_std`` политики.
             lif_v_th: порог спайка LIF.
             dt: шаг интегрирования Norse.
+            in_pop_size: размер входной популяции на компоненту наблюдения;
+                ``0`` — ``ConstantCurrentLIFEncoder`` (поведение по умолчанию).
+            out_pop_size: размер выходной популяции на компоненту действия/value;
+                ``0`` — ``LILinearCell`` + last-timestep (поведение по умолчанию);
+                ``>0`` — спайковый LIF-выход и ``PopulationDecoder`` по средней
+                частоте за всё ``T``.
         """
         super().__init__()
         self.log_std = nn.Parameter(torch.ones(1, num_outputs) * std)
         self.lif_params = make_lif_params(alpha, lif_v_th)
         self.dt = dt
-        self.constant_current_encoder = ConstantCurrentLIFEncoder(
-            T, p=self.lif_params, dt=self.dt
-        )
         self.T = T
         self.alpha = alpha
-        self.critic = build_snn_sequential(
-            num_inputs, hidden_sizes, 1, self.lif_params, self.dt
-        )
-        self.actor = build_snn_sequential(
-            num_inputs, hidden_sizes, num_outputs, self.lif_params, self.dt
-        )
+        self.in_pop_size = in_pop_size
+        self.out_pop_size = out_pop_size
+
+        if in_pop_size > 0:
+            self.encoder = PopulationLIFEncoder(
+                num_inputs, T, in_pop_size, dt=self.dt
+            )
+        else:
+            self.encoder = ConstantCurrentLIFEncoder(
+                T, p=self.lif_params, dt=self.dt
+            )
+        # совместимость со старым именем атрибута
+        self.constant_current_encoder = self.encoder
+
+        enc_features = num_inputs * max(in_pop_size, 1)
+        if out_pop_size > 0:
+            self.critic = build_snn_sequential_pop_out(
+                enc_features, hidden_sizes, 1, out_pop_size, self.lif_params, self.dt
+            )
+            self.actor = build_snn_sequential_pop_out(
+                enc_features,
+                hidden_sizes,
+                num_outputs,
+                out_pop_size,
+                self.lif_params,
+                self.dt,
+            )
+            self.critic_decoder = PopulationDecoder(1, out_pop_size)
+            self.actor_decoder = PopulationDecoder(num_outputs, out_pop_size)
+        else:
+            self.critic = build_snn_sequential(
+                enc_features, hidden_sizes, 1, self.lif_params, self.dt
+            )
+            self.actor = build_snn_sequential(
+                enc_features, hidden_sizes, num_outputs, self.lif_params, self.dt
+            )
+            self.critic_decoder = None
+            self.actor_decoder = None
 
     def forward(
         self,
@@ -136,29 +179,60 @@ class ActorCritic(nn.Module):
         """
         Прямой проход по T микрошагам.
 
+        При ``out_pop_size > 0`` действие политики — ``PopulationDecoder`` от
+        средней частоты выходной популяции за всё ``T``. ``mu_trace[t]`` —
+        та же decode-функция от частичной суммы спайков с знаменателем ``T``;
+        инвариант: ``mu_trace[-1]`` совпадает с ``mu`` (mean ``Normal``), из
+        которого сэмплируется команда на приводы. Логируются только декодированные
+        команды (после ``tanh``), не сырые firing rates.
+
         Возвращает:
             dist, value, actor_state, critic_state
             и опционально mu_trace / spike_activity, если запрошены адаптером.
         """
-        x = self.constant_current_encoder(x)
+        x = self.encoder(x)
         mu_trace = [] if return_mu_trace else None
         actor_spikes_per_t = [] if return_spike_activity else None
+        actor_spike_sum = 0
+        critic_spike_sum = 0
+        mu = None
+        value = None
+
         for t in range(self.T):
             x_t = x[t, :, :]
             if return_spike_activity:
-                value, critic_state, _ = forward_sequential_state_with_lif_spikes(
+                value_t, critic_state, _ = forward_sequential_state_with_lif_spikes(
                     self.critic, x_t, critic_state
                 )
-                mu, actor_state, actor_spikes = forward_sequential_state_with_lif_spikes(
+                mu_t, actor_state, actor_spikes = forward_sequential_state_with_lif_spikes(
                     self.actor, x_t, actor_state
                 )
-                actor_spikes_per_t.append(actor_spikes)
+                # только скрытые LIF; выходная популяция не в spike activity
+                if self.out_pop_size > 0:
+                    actor_spikes_per_t.append(actor_spikes[:-1])
+                else:
+                    actor_spikes_per_t.append(actor_spikes)
             else:
-                value, critic_state = self.critic(x_t, critic_state)
-                mu, actor_state = self.actor(x_t, actor_state)
-            mu = torch.tanh(mu)
-            if return_mu_trace:
-                mu_trace.append(mu)
+                value_t, critic_state = self.critic(x_t, critic_state)
+                mu_t, actor_state = self.actor(x_t, actor_state)
+
+            if self.out_pop_size > 0:
+                actor_spike_sum = actor_spike_sum + mu_t
+                critic_spike_sum = critic_spike_sum + value_t
+                if return_mu_trace:
+                    mu_trace.append(
+                        self.actor_decoder(actor_spike_sum / self.T)
+                    )
+            else:
+                mu = torch.tanh(mu_t)
+                value = value_t
+                if return_mu_trace:
+                    mu_trace.append(mu)
+
+        if self.out_pop_size > 0:
+            mu = self.actor_decoder(actor_spike_sum / self.T)
+            value = self.critic_decoder(critic_spike_sum / self.T)
+
         std = self.log_std.exp().expand_as(mu)
         dist = Normal(mu, std)
         extras = []
