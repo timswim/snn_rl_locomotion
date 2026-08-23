@@ -10,10 +10,14 @@ import textwrap
 import unittest
 from pathlib import Path
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SCRIPTS_DIR.parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import tests._bootstrap as _bootstrap  # noqa: F401,E402 — настройка sys.path
+
+_REPO_ROOT = _bootstrap.REPO_ROOT
+_SCRIPTS_DIR = _bootstrap.SCRIPTS_DIR
 
 from rl.optuna_driver import (  # noqa: E402
     BAD_METRIC_SENTINEL,

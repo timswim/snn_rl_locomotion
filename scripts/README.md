@@ -98,7 +98,7 @@ cd /path/to/SNN_RL_locomotion && mlflow ui
 Юнит-тесты драйвера (без симулятора):
 
 ```bash
-cd scripts && python test_optuna_driver.py
+python -m unittest discover -s tests -v
 ```
 
 ## Новый метод агента
