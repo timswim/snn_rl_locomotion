@@ -8,3 +8,8 @@ dt: 0.01
 mu_plot_steps: 10
 mu_plot_env: 0
 mu_plot_interval: 960
+in_pop_size: 0
+out_pop_size: 0
+# PopSAN-эксперимент, напр.:
+# in_pop_size: 10
+# out_pop_size: 10

@@ -5,3 +5,8 @@ T: 10
 alpha: 0.5
 lif_v_th: 0.4
 dt: 0.01
+in_pop_size: 0
+out_pop_size: 0
+# PopSAN на SNN-акторе, напр.:
+# in_pop_size: 10
+# out_pop_size: 10

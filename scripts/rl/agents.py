@@ -24,6 +24,17 @@ from .snn_state import (
 DEFAULT_HIDDEN_SIZES = [512, 256, 128]
 
 
+def _population_coding_type(in_pop_size, out_pop_size):
+    """Строка типа кодирования для MLflow (PopSAN vs поведение по умолчанию)."""
+    encoder = (
+        "PopulationLIFEncoder"
+        if in_pop_size > 0
+        else "ConstantCurrentLIFEncoder"
+    )
+    decoder = "rate-decode" if out_pop_size > 0 else "tanh(LI last-timestep)"
+    return f"{encoder} + {decoder}"
+
+
 class AgentAdapter(ABC):
     """Базовый адаптер: модель, скрытое состояние, диагностика."""
 
@@ -144,6 +155,8 @@ class SnnAgent(AgentAdapter):
         mu_plot_steps=10,
         mu_plot_env=0,
         mu_plot_interval=960,
+        in_pop_size=0,
+        out_pop_size=0,
     ):
         """
         Параметры:
@@ -151,12 +164,18 @@ class SnnAgent(AgentAdapter):
             T: микрошаги SNN на шаг среды.
             alpha, lif_v_th, dt: параметры LIF Norse.
             mu_plot_steps, mu_plot_env, mu_plot_interval: окно и период графиков mu/spikes.
+            in_pop_size: размер входной популяции на компоненту наблюдения;
+                ``0`` — ``ConstantCurrentLIFEncoder``.
+            out_pop_size: размер выходной популяции на компоненту действия/value;
+                ``0`` — ``LILinearCell`` + last-timestep; ``>0`` — rate-decode.
         """
         super().__init__(hidden_sizes=hidden_sizes)
         self.T = T
         self.alpha = alpha
         self.lif_v_th = lif_v_th
         self.dt = dt
+        self.in_pop_size = in_pop_size
+        self.out_pop_size = out_pop_size
         self.mu_plot_steps = mu_plot_steps
         self.mu_plot_env = mu_plot_env
         self.mu_plot_interval = mu_plot_interval
@@ -172,7 +191,12 @@ class SnnAgent(AgentAdapter):
             "T": self.T,
             "alpha": self.alpha,
             "lif_v_th": self.lif_v_th,
-            "coding_type": "ConstantCurrentLIFEncoder + tanh",
+            "dt": self.dt,
+            "in_pop_size": self.in_pop_size,
+            "out_pop_size": self.out_pop_size,
+            "coding_type": _population_coding_type(
+                self.in_pop_size, self.out_pop_size
+            ),
             "mu_plot_steps": self.mu_plot_steps,
             "mu_plot_env": self.mu_plot_env,
             "mu_plot_interval": self.mu_plot_interval,
@@ -188,6 +212,8 @@ class SnnAgent(AgentAdapter):
             alpha=self.alpha,
             lif_v_th=self.lif_v_th,
             dt=self.dt,
+            in_pop_size=self.in_pop_size,
+            out_pop_size=self.out_pop_size,
         )
 
     def init_hidden(self, num_envs, num_inputs, device):
@@ -293,17 +319,23 @@ class HybridAgent(AgentAdapter):
         alpha=0.5,
         lif_v_th=0.4,
         dt=0.01,
+        in_pop_size=0,
+        out_pop_size=0,
     ):
         """
         Параметры:
             hidden_sizes: размеры скрытых слоёв.
             T, alpha, lif_v_th, dt: параметры SNN-актора (критик — ANN).
+            in_pop_size, out_pop_size: популяционное кодирование только на SNN-акторе;
+                ``0`` — поведение по умолчанию.
         """
         super().__init__(hidden_sizes=hidden_sizes)
         self.T = T
         self.alpha = alpha
         self.lif_v_th = lif_v_th
         self.dt = dt
+        self.in_pop_size = in_pop_size
+        self.out_pop_size = out_pop_size
 
     def extra_log_params(self):
         """Параметры гибрида для MLflow (T, alpha, порог LIF)."""
@@ -313,6 +345,11 @@ class HybridAgent(AgentAdapter):
             "alpha": self.alpha,
             "lif_v_th": self.lif_v_th,
             "dt": self.dt,
+            "in_pop_size": self.in_pop_size,
+            "out_pop_size": self.out_pop_size,
+            "coding_type": _population_coding_type(
+                self.in_pop_size, self.out_pop_size
+            ),
             "model_type": "snn_actor_ann_critic",
         }
 
@@ -330,6 +367,8 @@ class HybridAgent(AgentAdapter):
             alpha=self.alpha,
             lif_v_th=self.lif_v_th,
             dt=self.dt,
+            in_pop_size=self.in_pop_size,
+            out_pop_size=self.out_pop_size,
         )
 
     def init_hidden(self, num_envs, num_inputs, device):
