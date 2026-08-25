@@ -158,20 +158,27 @@ class PPOTrainer:
                 rewards = []
                 masks = []
                 total_reward = 0
+                reward_manager = envs.env.reward_manager
+                term_reward_sums = {
+                    name: 0.0 for name in reward_manager.active_terms
+                }
+                step_dt = envs.env.step_dt
                 rollout_hidden = []
                 agent.on_rollout_start(step_idx, cfg.use_mlflow)
 
                 for rollout_step in range(cfg.num_steps):
-                    cached_sums = {}
-                    for term_name, buf in envs.env.reward_manager._episode_sums.items():
-                        cached_sums[term_name] = buf.clone()
-
                     rollout_hidden.append(agent.snapshot(hidden))
                     dist, value, hidden = agent.act(state, hidden, rollout_step)
                     action = dist.sample()
                     agent.after_action(action, rollout_step)
                     next_state, reward, terminated, truncated, _ = envs.step(action)
                     total_reward = total_reward + torch.sum(reward).item()
+                    # _step_reward хранит value/dt; *dt даёт вклад в reward (как в _reward_buf).
+                    for term_idx, term_name in enumerate(reward_manager.active_terms):
+                        term_reward_sums[term_name] += (
+                            reward_manager._step_reward[:, term_idx].sum().item()
+                            * step_dt
+                        )
 
                     done = torch.logical_or(terminated, truncated)
                     agent.reset_on_done(hidden, done)
@@ -186,21 +193,6 @@ class PPOTrainer:
                     state = next_state["policy"]
                     step_idx += 1
 
-                    if terminated.any():
-                        env_ids = terminated.nonzero(as_tuple=False).squeeze(-1)
-                        for i in env_ids:
-                            env_i = i.item()
-                            for term_name in cached_sums:
-                                episodic_value = (
-                                    cached_sums[term_name][env_i]
-                                    / envs.env.max_episode_length_s
-                                )
-                                logger.log_metric(
-                                    "Episode_Reward/%s" % term_name,
-                                    episodic_value.item(),
-                                    step=step_idx,
-                                )
-
                 agent.on_rollout_end(step_idx, logger)
 
                 mean_total_reward = total_reward / (cfg.num_envs * cfg.num_steps)
@@ -212,6 +204,14 @@ class PPOTrainer:
                     )
                     logger.log_metric(
                         "Reward/mean_total_reward", mean_total_reward, step=step_idx
+                    )
+                    denom = float(cfg.num_envs * cfg.num_steps)
+                    logger.log_metrics(
+                        {
+                            "Episode_Reward/%s" % name: total / denom
+                            for name, total in term_reward_sums.items()
+                        },
+                        step=step_idx,
                     )
 
                 next_value = agent.value(next_state["policy"], hidden)
