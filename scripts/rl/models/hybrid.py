@@ -12,7 +12,12 @@ from .population import (
     PopulationLIFEncoder,
     build_snn_sequential_pop_out,
 )
-from .snn import build_snn_sequential, make_lif_params
+from .snn import (
+    aggregate_spike_activity_over_T,
+    build_snn_sequential,
+    forward_sequential_state_with_lif_spikes,
+    make_lif_params,
+)
 
 
 class ActorCritic(nn.Module):
@@ -90,6 +95,7 @@ class ActorCritic(nn.Module):
         actor_state=None,
         critic_state=None,
         return_mu_trace=False,
+        return_spike_activity=False,
         **kwargs,
     ):
         """
@@ -99,19 +105,35 @@ class ActorCritic(nn.Module):
         средней частоты выходной популяции за всё ``T``. ``mu_trace[t]`` —
         decode частичной суммы с знаменателем ``T``; инвариант:
         ``mu_trace[-1]`` совпадает с ``mu`` (команда mean → сэмпл на приводы).
+        Логируются только декодированные команды (после ``tanh``), не сырые rates.
 
         Возвращает:
             dist, value, actor_state, critic_state — critic_state всегда None;
-            опционально mu_trace, если ``return_mu_trace=True``.
+            и опционально mu_trace / spike_activity, если запрошены адаптером.
         """
         value = self.critic(x)
         x_enc = self.encoder(x)
         mu_trace = [] if return_mu_trace else None
+        actor_spikes_per_t = [] if return_spike_activity else None
         actor_spike_sum = 0
         mu = None
 
         for t in range(self.T):
-            mu_t, actor_state = self.actor(x_enc[t, :, :], actor_state)
+            x_t = x_enc[t, :, :]
+            if return_spike_activity:
+                mu_t, actor_state, actor_spikes = (
+                    forward_sequential_state_with_lif_spikes(
+                        self.actor, x_t, actor_state
+                    )
+                )
+                # только скрытые LIF; выходная популяция не в spike activity
+                if self.out_pop_size > 0:
+                    actor_spikes_per_t.append(actor_spikes[:-1])
+                else:
+                    actor_spikes_per_t.append(actor_spikes)
+            else:
+                mu_t, actor_state = self.actor(x_t, actor_state)
+
             if self.out_pop_size > 0:
                 actor_spike_sum = actor_spike_sum + mu_t
                 if return_mu_trace:
@@ -128,6 +150,11 @@ class ActorCritic(nn.Module):
 
         std = self.log_std.exp().expand_as(mu)
         dist = Normal(mu, std)
+        extras = []
         if return_mu_trace:
-            return dist, value, actor_state, None, torch.stack(mu_trace, dim=0)
+            extras.append(torch.stack(mu_trace, dim=0))
+        if return_spike_activity:
+            extras.append(aggregate_spike_activity_over_T(actor_spikes_per_t))
+        if extras:
+            return (dist, value, actor_state, None, *extras)
         return dist, value, actor_state, None

@@ -90,7 +90,7 @@ class AgentAdapter(ABC):
         """Начальное скрытое состояние (None, если сеть без состояния)."""
         return None
 
-    def on_rollout_start(self, step_idx, use_mlflow):
+    def on_rollout_start(self, step_idx, use_mlflow, num_steps=1):
         """Подготовка к rollout (например, решить, писать ли mu-trace)."""
         pass
 
@@ -154,7 +154,7 @@ class SnnAgent(AgentAdapter):
         dt=0.01,
         mu_plot_steps=10,
         mu_plot_env=0,
-        mu_plot_interval=960,
+        mu_plot_interval=30,
         in_pop_size=0,
         out_pop_size=0,
     ):
@@ -163,7 +163,9 @@ class SnnAgent(AgentAdapter):
             hidden_sizes: размеры скрытых слоёв SNN.
             T: микрошаги SNN на шаг среды.
             alpha, lif_v_th, dt: параметры LIF Norse.
-            mu_plot_steps, mu_plot_env, mu_plot_interval: окно и период графиков mu/spikes.
+            mu_plot_steps, mu_plot_env: окно и индекс среды для графиков mu/spikes.
+            mu_plot_interval: период графиков в rollout'ах (шаг env =
+                ``mu_plot_interval * ppo.num_steps``).
             in_pop_size: размер входной популяции на компоненту наблюдения;
                 ``0`` — ``ConstantCurrentLIFEncoder``.
             out_pop_size: размер выходной популяции на компоненту действия/value;
@@ -199,7 +201,7 @@ class SnnAgent(AgentAdapter):
             ),
             "mu_plot_steps": self.mu_plot_steps,
             "mu_plot_env": self.mu_plot_env,
-            "mu_plot_interval": self.mu_plot_interval,
+            "mu_plot_interval_rollouts": self.mu_plot_interval,
         }
 
     def build_model(self, num_inputs, num_outputs):
@@ -226,10 +228,11 @@ class SnnAgent(AgentAdapter):
             detach_state(structural_zeros_like(critic_state)),
         )
 
-    def on_rollout_start(self, step_idx, use_mlflow):
+    def on_rollout_start(self, step_idx, use_mlflow, num_steps=1):
         """Решает, писать ли mu-trace и spikes в этом rollout."""
+        rollout_idx = step_idx // max(int(num_steps), 1)
         self._trace_this_rollout = bool(use_mlflow) and (
-            step_idx % self.mu_plot_interval == 0
+            rollout_idx % self.mu_plot_interval == 0
         )
         self._mu_trace_parts = []
         self._action_parts = []
@@ -308,7 +311,7 @@ class SnnAgent(AgentAdapter):
 
 
 class HybridAgent(AgentAdapter):
-    """Адаптер гибрида: SNN-актор + ANN-критик (графики актора — вне скоупа)."""
+    """Адаптер гибрида: SNN-актор + ANN-критик; mu-trace и spike-графики актора."""
 
     name = "hybrid"
 
@@ -319,6 +322,9 @@ class HybridAgent(AgentAdapter):
         alpha=0.5,
         lif_v_th=0.4,
         dt=0.01,
+        mu_plot_steps=10,
+        mu_plot_env=0,
+        mu_plot_interval=30,
         in_pop_size=0,
         out_pop_size=0,
     ):
@@ -326,6 +332,9 @@ class HybridAgent(AgentAdapter):
         Параметры:
             hidden_sizes: размеры скрытых слоёв.
             T, alpha, lif_v_th, dt: параметры SNN-актора (критик — ANN).
+            mu_plot_steps, mu_plot_env: окно и индекс среды для графиков mu/spikes.
+            mu_plot_interval: период графиков в rollout'ах (шаг env =
+                ``mu_plot_interval * ppo.num_steps``).
             in_pop_size, out_pop_size: популяционное кодирование только на SNN-акторе;
                 ``0`` — поведение по умолчанию.
         """
@@ -336,9 +345,16 @@ class HybridAgent(AgentAdapter):
         self.dt = dt
         self.in_pop_size = in_pop_size
         self.out_pop_size = out_pop_size
+        self.mu_plot_steps = mu_plot_steps
+        self.mu_plot_env = mu_plot_env
+        self.mu_plot_interval = mu_plot_interval
+        self._trace_this_rollout = False
+        self._mu_trace_parts = []
+        self._action_parts = []
+        self._spike_activity_parts = []
 
     def extra_log_params(self):
-        """Параметры гибрида для MLflow (T, alpha, порог LIF)."""
+        """Параметры гибрида для MLflow (T, alpha, порог LIF, настройки графиков)."""
         return {
             "hidden_sizes": self.hidden_sizes,
             "T": self.T,
@@ -351,6 +367,9 @@ class HybridAgent(AgentAdapter):
                 self.in_pop_size, self.out_pop_size
             ),
             "model_type": "snn_actor_ann_critic",
+            "mu_plot_steps": self.mu_plot_steps,
+            "mu_plot_env": self.mu_plot_env,
+            "mu_plot_interval_rollouts": self.mu_plot_interval,
         }
 
     def checkpoint_extra(self):
@@ -378,15 +397,42 @@ class HybridAgent(AgentAdapter):
             _, _, actor_state, _ = self.model(z, None, None)
         return detach_state(structural_zeros_like(actor_state))
 
+    def on_rollout_start(self, step_idx, use_mlflow, num_steps=1):
+        """Решает, писать ли mu-trace и spikes в этом rollout."""
+        rollout_idx = step_idx // max(int(num_steps), 1)
+        self._trace_this_rollout = bool(use_mlflow) and (
+            rollout_idx % self.mu_plot_interval == 0
+        )
+        self._mu_trace_parts = []
+        self._action_parts = []
+        self._spike_activity_parts = []
+
     def snapshot(self, hidden):
         """Detach состояния актора для PPO replay."""
         return detach_state(hidden)
 
     def act(self, obs, hidden, rollout_step):
-        """Шаг гибрида: SNN-актор со состоянием, ANN-критик без него."""
-        dist, value, actor_state, _ = self.model(obs, hidden, None)
+        """Шаг гибрида; в окне трассировки собирает mu и spikes актора."""
+        capture = self._trace_this_rollout and rollout_step < self.mu_plot_steps
+        if capture:
+            dist, value, actor_state, _, mu_trace, spike_activity = self.model(
+                obs,
+                hidden,
+                None,
+                return_mu_trace=True,
+                return_spike_activity=True,
+            )
+            self._mu_trace_parts.append(mu_trace[:, self.mu_plot_env, :].detach().cpu())
+            self._spike_activity_parts.append(spike_activity)
+        else:
+            dist, value, actor_state, _ = self.model(obs, hidden, None)
         actor_state = detach_state(actor_state)
         return dist, value, actor_state
+
+    def after_action(self, action, rollout_step):
+        """Сохраняет сэмплированное действие среды ``mu_plot_env`` для графика."""
+        if self._trace_this_rollout and rollout_step < self.mu_plot_steps:
+            self._action_parts.append(action[self.mu_plot_env].detach().cpu())
 
     def reset_on_done(self, hidden, done):
         """Обнуляет скрытое состояние актора у завершённых сред."""
@@ -394,6 +440,24 @@ class HybridAgent(AgentAdapter):
             return
         env_ids = torch.where(done)[0]
         reset_state_batch_indices(hidden, env_ids)
+
+    def on_rollout_end(self, step_idx, logger):
+        """Пишет графики mu-trace и spike activity актора в MLflow."""
+        if self._trace_this_rollout and self._mu_trace_parts:
+            log_mu_trace_plot(
+                self._mu_trace_parts,
+                self._action_parts,
+                self.mu_plot_env,
+                step_idx,
+                logger,
+            )
+        if self._trace_this_rollout and self._spike_activity_parts:
+            log_spike_activity_plots(
+                self._spike_activity_parts,
+                self.hidden_sizes,
+                step_idx,
+                logger,
+            )
 
     def stack_snapshots(self, snapshots):
         """Склеивает состояния актора; критик — ``None``."""

@@ -7,7 +7,8 @@ lif_v_th: 0.4
 dt: 0.01
 mu_plot_steps: 10
 mu_plot_env: 0
-mu_plot_interval: 960
+# Период графиков mu/spikes в rollout'ах (env steps = interval * ppo.num_steps).
+mu_plot_interval: 30
 in_pop_size: 0
 out_pop_size: 0
 # PopSAN-эксперимент, напр.:

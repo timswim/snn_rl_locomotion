@@ -164,7 +164,7 @@ class PPOTrainer:
                 }
                 step_dt = envs.env.step_dt
                 rollout_hidden = []
-                agent.on_rollout_start(step_idx, cfg.use_mlflow)
+                agent.on_rollout_start(step_idx, cfg.use_mlflow, cfg.num_steps)
 
                 for rollout_step in range(cfg.num_steps):
                     rollout_hidden.append(agent.snapshot(hidden))
