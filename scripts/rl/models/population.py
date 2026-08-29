@@ -1,8 +1,7 @@
-"""Популяционное кодирование/декодирование (PopSAN): RBF+Poisson encoder и rate-decoder."""
+"""Популяционное кодирование/декодирование (PopSAN): RBF encoder и rate-decoder."""
 
 import torch
 import torch.nn as nn
-from norse.torch.functional.encode import poisson_encode
 from norse.torch.module.lif import LIFCell
 from norse.torch.module.sequential import SequentialState
 
@@ -40,12 +39,14 @@ class PopulationDecoder(nn.Module):
 
 class PopulationLIFEncoder(nn.Module):
     """
-    Входной популяционный энкодер: RBF с обучаемыми ``μ, σ`` + Poisson по времени.
+    Входной популяционный энкодер: RBF с обучаемыми ``μ, σ`` + детерминированный
+    rate-код по времени (как deterministic encoding в PopSAN+PPO).
 
-    Для каждой компоненты наблюдения строится популяция нейронов с гауссовыми
-    рецептивными полями; амплитуда возбуждения разворачивается в спайковый
-    тензор длины ``seq_length`` через ``poisson_encode`` (как probabilistic
-    encoder в PopSAN). API совместим с ``ConstantCurrentLIFEncoder``:
+    Для каждой компоненты наблюдения строится популяция с гауссовыми рецептивными
+    полями; амплитуда ``ae`` масштабируется в ожидаемую per-step активность
+    ``dt * f_max * ae`` и повторяется на каждом из ``seq_length`` микрошагов.
+    Без Poisson: повторный ``forward`` на том же ``obs`` даёт тот же тензор —
+    совместимо с PPO replay. API как у ``ConstantCurrentLIFEncoder``:
     ``(B, N) → (T, B, N * pop_size)``.
     """
 
@@ -66,7 +67,7 @@ class PopulationLIFEncoder(nn.Module):
             pop_size: размер популяции на одну компоненту наблюдения.
             mean_range: ``(low, high)`` — начальный диапазон ``μ`` (linspace).
             std_init: начальное значение ``σ`` для всех нейронов популяции.
-            f_max: максимальная частота Poisson-кодирования (Гц).
+            f_max: масштаб частоты (Гц); с ``dt`` задаёт per-step rate ``dt*f_max*ae``.
             dt: шаг интегрирования (должен совпадать с ``dt`` модели).
         """
         super().__init__()
@@ -89,13 +90,15 @@ class PopulationLIFEncoder(nn.Module):
             obs: наблюдения ``(B, obs_dim)``.
 
         Возвращает:
-            спайки ``(T, B, obs_dim * pop_size)``.
+            детерминированный rate-код ``(T, B, obs_dim * pop_size)``.
         """
         # (B, N, 1) vs (1, N, P) → AE (B, N, P)
         x = obs.view(-1, self.obs_dim, 1)
         ae = torch.exp(-0.5 * ((x - self.mean) / self.std).pow(2))
         ae = ae.reshape(ae.shape[0], -1)  # (B, N*P)
-        return poisson_encode(ae, self.seq_length, f_max=self.f_max, dt=self.dt)
+        # E[poisson spike] = dt * f_max * ae при прежнем poisson_encode
+        rate = (self.dt * self.f_max * ae).clamp(max=1.0)
+        return rate.unsqueeze(0).expand(self.seq_length, -1, -1).contiguous()
 
 
 def build_snn_sequential_pop_out(

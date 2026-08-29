@@ -36,6 +36,23 @@ class TestPopulationCoding(unittest.TestCase):
         spikes = enc(self.obs)
         self.assertEqual(spikes.shape, (self.T, self.B, self.obs_dim * self.in_pop))
 
+    def test_encoder_deterministic(self):
+        """Повторный encode на том же obs даёт тот же тензор (PPO replay)."""
+        enc = PopulationLIFEncoder(self.obs_dim, self.T, self.in_pop)
+        a = enc(self.obs)
+        b = enc(self.obs)
+        self.assertTrue(torch.equal(a, b))
+        # все микрошаги — одна и та же rate-карта
+        self.assertTrue(torch.equal(a[0], a[-1]))
+
+    def test_encoder_rbf_trainable(self):
+        """Детерминированный rate-код пропускает градиент в mean/std."""
+        enc = PopulationLIFEncoder(self.obs_dim, self.T, self.in_pop)
+        out = enc(self.obs)
+        out.sum().backward()
+        self.assertIsNotNone(enc.mean.grad)
+        self.assertIsNotNone(enc.std.grad)
+
     def test_decoder_shapes(self):
         dec = PopulationDecoder(self.act_dim, self.out_pop)
         rates = torch.rand(self.B, self.act_dim * self.out_pop)
