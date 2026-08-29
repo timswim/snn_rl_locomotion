@@ -2,7 +2,7 @@
 # Агент подключается через defaults; CLI: python train.py agent=snn ppo.lr=1e-4
 
 defaults:
-  - agent: ann
+  - agent: hybrid
   - _self_
 
 task: Isaac-Velocity-Flat-Unitree-A1-v0

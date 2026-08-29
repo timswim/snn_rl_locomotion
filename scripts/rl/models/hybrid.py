@@ -4,9 +4,8 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-from norse.torch.module.encode import ConstantCurrentLIFEncoder
-
 from .ann import build_mlp
+from .obs_encode import ObsScaler, SignedConstantCurrentLIFEncoder
 from .population import (
     PopulationDecoder,
     PopulationLIFEncoder,
@@ -35,6 +34,8 @@ class ActorCritic(nn.Module):
         dt=0.01,
         in_pop_size=0,
         out_pop_size=0,
+        obs_scale=None,
+        obs_clip=1.0,
     ):
         """
         Параметры:
@@ -46,11 +47,15 @@ class ActorCritic(nn.Module):
             lif_v_th: порог спайка LIF.
             dt: шаг интегрирования Norse.
             in_pop_size: размер входной популяции на компоненту наблюдения;
-                ``0`` — ``ConstantCurrentLIFEncoder`` (поведение по умолчанию).
+                ``0`` — ``SignedConstantCurrentLIFEncoder``; ``>0`` —
+                ``PopulationLIFEncoder``. Перед энкодером актора —
+                ``ObsScaler``. ANN-критик получает сырое наблюдение.
             out_pop_size: размер выходной популяции на компоненту действия;
                 ``0`` — ``LILinearCell`` + last-timestep; ``>0`` — спайковый
                 LIF-выход актора и ``PopulationDecoder`` по rate за ``T``.
                 ANN-критик популяцией не кодируется.
+            obs_scale: per-dim делители (из observation manager); ``None`` → единицы.
+            obs_clip: clip после scale (по умолчанию ``[-1, 1]``).
         """
         super().__init__()
         self.log_std = nn.Parameter(torch.ones(1, num_outputs) * std)
@@ -60,18 +65,20 @@ class ActorCritic(nn.Module):
         self.alpha = alpha
         self.in_pop_size = in_pop_size
         self.out_pop_size = out_pop_size
+        self.obs_scaler = ObsScaler(num_inputs, scale=obs_scale, clip=obs_clip)
 
         if in_pop_size > 0:
             self.encoder = PopulationLIFEncoder(
                 num_inputs, T, in_pop_size, dt=self.dt
             )
+            enc_features = num_inputs * in_pop_size
         else:
-            self.encoder = ConstantCurrentLIFEncoder(
+            self.encoder = SignedConstantCurrentLIFEncoder(
                 T, p=self.lif_params, dt=self.dt
             )
+            enc_features = num_inputs * 2
         self.constant_current_encoder = self.encoder
 
-        enc_features = num_inputs * max(in_pop_size, 1)
         self.critic = build_mlp(num_inputs, hidden_sizes, 1)
         if out_pop_size > 0:
             self.actor = build_snn_sequential_pop_out(
@@ -99,7 +106,8 @@ class ActorCritic(nn.Module):
         **kwargs,
     ):
         """
-        Прямой проход: критик по сырому наблюдению, актор по T микрошагам SNN.
+        Прямой проход: критик по сырому наблюдению, актор по scaled obs и
+        T микрошагам SNN.
 
         При ``out_pop_size > 0`` mean политики — ``PopulationDecoder`` от
         средней частоты выходной популяции за всё ``T``. ``mu_trace[t]`` —
@@ -112,7 +120,7 @@ class ActorCritic(nn.Module):
             и опционально mu_trace / spike_activity, если запрошены адаптером.
         """
         value = self.critic(x)
-        x_enc = self.encoder(x)
+        x_enc = self.encoder(self.obs_scaler(x))
         mu_trace = [] if return_mu_trace else None
         actor_spikes_per_t = [] if return_spike_activity else None
         actor_spike_sum = 0

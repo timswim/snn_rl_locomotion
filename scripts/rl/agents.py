@@ -13,6 +13,7 @@ import torch.optim as optim
 from .logging import log_mu_trace_plot, log_spike_activity_plots
 from .models.ann import ActorCritic as AnnActorCritic
 from .models.hybrid import ActorCritic as HybridActorCritic
+from .models.obs_encode import parse_obs_scale_cfg
 from .models.snn import ActorCritic as SnnActorCritic
 from .snn_state import (
     detach_state,
@@ -27,9 +28,9 @@ DEFAULT_HIDDEN_SIZES = [512, 256, 128]
 def _population_coding_type(in_pop_size, out_pop_size):
     """Строка типа кодирования для MLflow (PopSAN vs поведение по умолчанию)."""
     encoder = (
-        "PopulationLIFEncoder"
+        "ObsScaler+PopulationLIFEncoder"
         if in_pop_size > 0
-        else "ConstantCurrentLIFEncoder"
+        else "ObsScaler+SignedConstantCurrentLIFEncoder"
     )
     decoder = "rate-decode" if out_pop_size > 0 else "tanh(LI last-timestep)"
     return f"{encoder} + {decoder}"
@@ -61,8 +62,15 @@ class AgentAdapter(ABC):
         """Дополнительные поля чекпоинта."""
         return {}
 
-    def build(self, num_inputs, num_outputs, device, lr):
-        """Создаёт модель и оптимизатор на устройстве."""
+    def build(self, num_inputs, num_outputs, device, lr, obs_scale=None):
+        """
+        Создаёт модель и оптимизатор на устройстве.
+
+        Параметры:
+            obs_scale: опциональный per-dim тензор для SNN/hybrid ``ObsScaler``;
+                ANN игнорирует.
+        """
+        self._obs_scale = obs_scale
         self.model = self.build_model(num_inputs, num_outputs).to(device)
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
         return self.model, self.optimizer
@@ -157,6 +165,7 @@ class SnnAgent(AgentAdapter):
         mu_plot_interval=30,
         in_pop_size=0,
         out_pop_size=0,
+        obs_scale=None,
     ):
         """
         Параметры:
@@ -167,9 +176,11 @@ class SnnAgent(AgentAdapter):
             mu_plot_interval: период графиков в rollout'ах (шаг env =
                 ``mu_plot_interval * ppo.num_steps``).
             in_pop_size: размер входной популяции на компоненту наблюдения;
-                ``0`` — ``ConstantCurrentLIFEncoder``.
+                ``0`` — signed current-LIF; ``>0`` — PopSAN RBF.
             out_pop_size: размер выходной популяции на компоненту действия/value;
                 ``0`` — ``LILinearCell`` + last-timestep; ``>0`` — rate-decode.
+            obs_scale: Hydra-dict ``{clip, default, terms}``; scale-вектор
+                собирает trainer из ObservationManager.
         """
         super().__init__(hidden_sizes=hidden_sizes)
         self.T = T
@@ -178,6 +189,10 @@ class SnnAgent(AgentAdapter):
         self.dt = dt
         self.in_pop_size = in_pop_size
         self.out_pop_size = out_pop_size
+        self.obs_scale_cfg = obs_scale
+        self._obs_scale_terms, self._obs_scale_default, self._obs_clip = (
+            parse_obs_scale_cfg(obs_scale)
+        )
         self.mu_plot_steps = mu_plot_steps
         self.mu_plot_env = mu_plot_env
         self.mu_plot_interval = mu_plot_interval
@@ -199,6 +214,9 @@ class SnnAgent(AgentAdapter):
             "coding_type": _population_coding_type(
                 self.in_pop_size, self.out_pop_size
             ),
+            "obs_scale_terms": str(self._obs_scale_terms),
+            "obs_scale_default": self._obs_scale_default,
+            "obs_scale_clip": self._obs_clip,
             "mu_plot_steps": self.mu_plot_steps,
             "mu_plot_env": self.mu_plot_env,
             "mu_plot_interval_rollouts": self.mu_plot_interval,
@@ -216,6 +234,8 @@ class SnnAgent(AgentAdapter):
             dt=self.dt,
             in_pop_size=self.in_pop_size,
             out_pop_size=self.out_pop_size,
+            obs_scale=getattr(self, "_obs_scale", None),
+            obs_clip=self._obs_clip,
         )
 
     def init_hidden(self, num_envs, num_inputs, device):
@@ -327,6 +347,7 @@ class HybridAgent(AgentAdapter):
         mu_plot_interval=30,
         in_pop_size=0,
         out_pop_size=0,
+        obs_scale=None,
     ):
         """
         Параметры:
@@ -337,6 +358,8 @@ class HybridAgent(AgentAdapter):
                 ``mu_plot_interval * ppo.num_steps``).
             in_pop_size, out_pop_size: популяционное кодирование только на SNN-акторе;
                 ``0`` — поведение по умолчанию.
+            obs_scale: Hydra-dict ``{clip, default, terms}``; scale-вектор
+                собирает trainer из ObservationManager.
         """
         super().__init__(hidden_sizes=hidden_sizes)
         self.T = T
@@ -345,6 +368,10 @@ class HybridAgent(AgentAdapter):
         self.dt = dt
         self.in_pop_size = in_pop_size
         self.out_pop_size = out_pop_size
+        self.obs_scale_cfg = obs_scale
+        self._obs_scale_terms, self._obs_scale_default, self._obs_clip = (
+            parse_obs_scale_cfg(obs_scale)
+        )
         self.mu_plot_steps = mu_plot_steps
         self.mu_plot_env = mu_plot_env
         self.mu_plot_interval = mu_plot_interval
@@ -367,6 +394,9 @@ class HybridAgent(AgentAdapter):
                 self.in_pop_size, self.out_pop_size
             ),
             "model_type": "snn_actor_ann_critic",
+            "obs_scale_terms": str(self._obs_scale_terms),
+            "obs_scale_default": self._obs_scale_default,
+            "obs_scale_clip": self._obs_clip,
             "mu_plot_steps": self.mu_plot_steps,
             "mu_plot_env": self.mu_plot_env,
             "mu_plot_interval_rollouts": self.mu_plot_interval,
@@ -388,6 +418,8 @@ class HybridAgent(AgentAdapter):
             dt=self.dt,
             in_pop_size=self.in_pop_size,
             out_pop_size=self.out_pop_size,
+            obs_scale=getattr(self, "_obs_scale", None),
+            obs_clip=self._obs_clip,
         )
 
     def init_hidden(self, num_envs, num_inputs, device):

@@ -14,7 +14,80 @@ if str(_REPO_ROOT) not in sys.path:
 
 import tests._bootstrap  # noqa: F401,E402 — настройка sys.path
 
-from rl.models import PopulationDecoder, PopulationLIFEncoder, SnnActorCritic  # noqa: E402
+from rl.models import (  # noqa: E402
+    ObsScaler,
+    PopulationDecoder,
+    PopulationLIFEncoder,
+    SignedConstantCurrentLIFEncoder,
+    SnnActorCritic,
+    build_obs_scale,
+    parse_obs_scale_cfg,
+)
+from rl.models.snn import make_lif_params  # noqa: E402
+
+
+class TestObsScaler(unittest.TestCase):
+    """Фиксированный per-term scale + clip из имён термов."""
+
+    def test_build_obs_scale_by_terms(self):
+        names = ["base_lin_vel", "joint_vel_rel", "last_action"]
+        dims = [(3,), (12,), (12,)]
+        scale = build_obs_scale(
+            names,
+            dims,
+            term_scales={"base_lin_vel": 1.0, "joint_vel_rel": 21.0},
+            default=1.0,
+        )
+        self.assertEqual(scale.numel(), 27)
+        self.assertTrue(torch.allclose(scale[:3], torch.ones(3)))
+        self.assertTrue(torch.allclose(scale[3:15], torch.full((12,), 21.0)))
+        self.assertTrue(torch.allclose(scale[15:], torch.ones(12)))
+
+    def test_clip_and_scale(self):
+        scale = build_obs_scale(
+            ["a", "b"],
+            [(2,), (2,)],
+            term_scales={"a": 1.0, "b": 21.0},
+        )
+        scaler = ObsScaler(4, scale=scale, clip=1.0)
+        obs = torch.tensor([[-1.5, 0.5, 42.0, 0.0]])
+        out = scaler(obs)
+        self.assertTrue(torch.all(out >= -1.0) and torch.all(out <= 1.0))
+        self.assertAlmostEqual(out[0, 0].item(), -1.0)
+        self.assertAlmostEqual(out[0, 2].item(), 1.0)
+
+    def test_default_ones_when_scale_none(self):
+        scaler = ObsScaler(12)
+        obs = torch.full((1, 12), 2.0)
+        out = scaler(obs)
+        self.assertTrue(torch.allclose(out, torch.ones(1, 12)))
+
+    def test_parse_obs_scale_cfg(self):
+        terms, default, clip = parse_obs_scale_cfg(
+            {"clip": 1.0, "default": 2.0, "terms": {"joint_vel_rel": 21}}
+        )
+        self.assertEqual(terms["joint_vel_rel"], 21.0)
+        self.assertEqual(default, 2.0)
+        self.assertEqual(clip, 1.0)
+        terms, default, clip = parse_obs_scale_cfg(None)
+        self.assertEqual(terms, {})
+        self.assertEqual(default, 1.0)
+
+
+class TestSignedConstantCurrentLIFEncoder(unittest.TestCase):
+    """Signed-split: отрицательные компоненты тоже дают ток."""
+
+    def test_shapes_and_negative_activity(self):
+        T, B, N = 5, 3, 4
+        enc = SignedConstantCurrentLIFEncoder(T, p=make_lif_params(0.5, 0.4), dt=0.01)
+        x = torch.tensor([[0.8, -0.9, 0.0, 0.3]]).expand(B, -1)
+        spikes = enc(x)
+        self.assertEqual(spikes.shape, (T, B, 2 * N))
+        # pos channel 0 (0.8) и neg channel for dim1 (0.9) должны спайкать
+        self.assertTrue((spikes[:, :, 0] > 0).any())
+        self.assertTrue((spikes[:, :, N + 1] > 0).any())
+        # neg channel for dim0 (relu(-0.8)=0) — тишина
+        self.assertTrue(torch.all(spikes[:, :, N] == 0))
 
 
 class TestPopulationCoding(unittest.TestCase):
@@ -82,6 +155,29 @@ class TestPopulationCoding(unittest.TestCase):
             in_pop_size=0,
             out_pop_size=0,
         )
+        self.assertIsInstance(model.encoder, SignedConstantCurrentLIFEncoder)
+        dist, value, _, _ = model(self.obs)
+        self.assertEqual(dist.mean.shape, (self.B, self.act_dim))
+        self.assertEqual(value.shape, (self.B, 1))
+
+    def test_snn_with_explicit_obs_scale(self):
+        scale = build_obs_scale(
+            ["x", "y"],
+            [(6,), (6,)],
+            term_scales={"y": 2.0},
+            default=1.0,
+        )
+        model = SnnActorCritic(
+            self.obs_dim,
+            self.act_dim,
+            self.hidden,
+            T=4,
+            in_pop_size=0,
+            out_pop_size=0,
+            obs_scale=scale,
+            obs_clip=1.0,
+        )
+        self.assertTrue(torch.allclose(model.obs_scaler.scale[6:], torch.full((6,), 2.0)))
         dist, value, _, _ = model(self.obs)
         self.assertEqual(dist.mean.shape, (self.B, self.act_dim))
         self.assertEqual(value.shape, (self.B, 1))

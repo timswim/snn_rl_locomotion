@@ -6,11 +6,11 @@ import torch.nn as nn
 from torch.distributions import Normal
 
 from norse.torch.functional.lif import LIFParameters
-from norse.torch.module.encode import ConstantCurrentLIFEncoder
 from norse.torch.module.leaky_integrator import LILinearCell
 from norse.torch.module.lif import LIFCell
 from norse.torch.module.sequential import SequentialState
 
+from .obs_encode import ObsScaler, SignedConstantCurrentLIFEncoder
 from .population import (
     PopulationDecoder,
     PopulationLIFEncoder,
@@ -22,8 +22,8 @@ def make_lif_params(alpha, lif_v_th):
     """
     Параметры LIF.
 
-    v_th=1.0 (дефолт Norse) слишком высок для кодов в [0, 1]:
-    скрытые LIF не спайкают, LILinearCell на выходе не получает входа → mu = 0.
+    v_th=1.0 (дефолт Norse) слишком высок для токов в [0, 1] после
+    ``ObsScaler`` + signed-split / PopSAN rate: скрытые LIF не спайкают.
     """
     return LIFParameters(
         method="triangle",
@@ -105,6 +105,8 @@ class ActorCritic(nn.Module):
         dt=0.01,
         in_pop_size=0,
         out_pop_size=0,
+        obs_scale=None,
+        obs_clip=1.0,
     ):
         """
         Параметры:
@@ -116,11 +118,15 @@ class ActorCritic(nn.Module):
             lif_v_th: порог спайка LIF.
             dt: шаг интегрирования Norse.
             in_pop_size: размер входной популяции на компоненту наблюдения;
-                ``0`` — ``ConstantCurrentLIFEncoder`` (поведение по умолчанию).
+                ``0`` — ``SignedConstantCurrentLIFEncoder`` (relu± + current-LIF);
+                ``>0`` — ``PopulationLIFEncoder`` (RBF). Перед обоими —
+                ``ObsScaler``.
             out_pop_size: размер выходной популяции на компоненту действия/value;
                 ``0`` — ``LILinearCell`` + last-timestep (поведение по умолчанию);
                 ``>0`` — спайковый LIF-выход и ``PopulationDecoder`` по средней
                 частоте за всё ``T``.
+            obs_scale: per-dim делители (из observation manager); ``None`` → единицы.
+            obs_clip: clip после scale (по умолчанию ``[-1, 1]``).
         """
         super().__init__()
         self.log_std = nn.Parameter(torch.ones(1, num_outputs) * std)
@@ -130,19 +136,20 @@ class ActorCritic(nn.Module):
         self.alpha = alpha
         self.in_pop_size = in_pop_size
         self.out_pop_size = out_pop_size
+        self.obs_scaler = ObsScaler(num_inputs, scale=obs_scale, clip=obs_clip)
 
         if in_pop_size > 0:
             self.encoder = PopulationLIFEncoder(
                 num_inputs, T, in_pop_size, dt=self.dt
             )
+            enc_features = num_inputs * in_pop_size
         else:
-            self.encoder = ConstantCurrentLIFEncoder(
+            self.encoder = SignedConstantCurrentLIFEncoder(
                 T, p=self.lif_params, dt=self.dt
             )
+            enc_features = num_inputs * 2
         # совместимость со старым именем атрибута
         self.constant_current_encoder = self.encoder
-
-        enc_features = num_inputs * max(in_pop_size, 1)
         if out_pop_size > 0:
             self.critic = build_snn_sequential_pop_out(
                 enc_features, hidden_sizes, 1, out_pop_size, self.lif_params, self.dt
@@ -190,7 +197,7 @@ class ActorCritic(nn.Module):
             dist, value, actor_state, critic_state
             и опционально mu_trace / spike_activity, если запрошены адаптером.
         """
-        x = self.encoder(x)
+        x = self.encoder(self.obs_scaler(x))
         mu_trace = [] if return_mu_trace else None
         actor_spikes_per_t = [] if return_spike_activity else None
         actor_spike_sum = 0

@@ -9,7 +9,40 @@ import numpy as np
 import torch
 
 from .logging import MLflowLogger
+from .models.obs_encode import build_obs_scale_from_manager
 from .ppo import compute_gae, ppo_update
+
+
+def _resolve_isaac_env(envs):
+    """Базовый Isaac Lab env под возможными gym-wrapper'ами."""
+    return envs.unwrapped if hasattr(envs, "unwrapped") else envs
+
+
+def _build_agent_obs_scale(agent, envs):
+    """
+    Собирает per-dim scale из ObservationManager, если у агента есть ``obs_scale_cfg``.
+
+    ANN / агенты без конфига → ``None`` (модель использует единицы).
+    """
+    if getattr(agent, "obs_scale_cfg", None) is None:
+        return None
+    isaac_env = _resolve_isaac_env(envs)
+    if not hasattr(isaac_env, "observation_manager"):
+        raise AttributeError(
+            "Не найден observation_manager у среды %r" % type(isaac_env)
+        )
+    scale = build_obs_scale_from_manager(
+        isaac_env.observation_manager,
+        group="policy",
+        term_scales=agent._obs_scale_terms,
+        default=agent._obs_scale_default,
+    )
+    term_names = isaac_env.observation_manager.active_terms["policy"]
+    print(
+        "[INFO] ObsScaler from ObservationManager policy terms: %s (dim=%d)"
+        % (term_names, scale.numel())
+    )
+    return scale
 
 
 @dataclass
@@ -136,7 +169,15 @@ class PPOTrainer:
             num_outputs = envs.action_space.shape[1]
             print("State Num: %d, Action Num: %d" % (num_inputs, num_outputs))
 
-            agent.build(num_inputs, num_outputs, self.device, cfg.lr)
+            obs_scale = _build_agent_obs_scale(agent, envs)
+            if obs_scale is not None and obs_scale.numel() != num_inputs:
+                raise ValueError(
+                    "obs_scale length %d != policy obs dim %d"
+                    % (obs_scale.numel(), num_inputs)
+                )
+            agent.build(
+                num_inputs, num_outputs, self.device, cfg.lr, obs_scale=obs_scale
+            )
 
             if cfg.checkpoint_path and os.path.isfile(cfg.checkpoint_path):
                 step_idx = agent.load_checkpoint(cfg.checkpoint_path, self.device)
