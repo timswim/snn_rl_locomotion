@@ -21,10 +21,10 @@ obs_scale:
   default: 1.0
   terms:
     base_lin_vel: 1.0
-    base_ang_vel: 1.5
+    base_ang_vel: 5.0
     projected_gravity: 1.0
     velocity_commands: 1.0
     joint_pos_rel: 2.0
     joint_vel_rel: 21.0
-    last_action: 1.0
+    last_action: 5.0
     height_scan: 1.0
