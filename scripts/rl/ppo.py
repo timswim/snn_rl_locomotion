@@ -99,8 +99,9 @@ def ppo_update(
             critic_states_flat,
         ):
             dist, value, _, _ = model(state, actor_s, critic_s)
-            entropy = dist.entropy().mean()
-            new_log_probs = dist.log_prob(action)
+            # Factored Normal over actuators: joint log-prob / entropy sum over dims.
+            entropy = dist.entropy().sum(dim=-1).mean()
+            new_log_probs = dist.log_prob(action).sum(dim=-1, keepdim=True)
 
             ratio = (new_log_probs - old_log_probs).exp()
             surr1 = ratio * advantage

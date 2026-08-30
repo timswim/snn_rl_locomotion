@@ -16,6 +16,7 @@ ppo:
   mini_batch_size: 256
   ppo_epochs: 5
   clip_param: 0.2
+  entropy_coef: 1.0e-4
   max_steps: 50000
   gamma: 0.99
   tau: 0.95

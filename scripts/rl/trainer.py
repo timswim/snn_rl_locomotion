@@ -60,6 +60,7 @@ class TrainConfig:
     mini_batch_size: int = 192
     ppo_epochs: int = 5
     clip_param: float = 0.2
+    entropy_coef: float = 1e-4
     max_steps: int = 50000
     gamma: float = 0.99
     tau: float = 0.95
@@ -130,6 +131,7 @@ class PPOTrainer:
             "mini_batch_size": cfg.mini_batch_size,
             "ppo_epochs": cfg.ppo_epochs,
             "clip_param": cfg.clip_param,
+            "entropy_coef": cfg.entropy_coef,
             "max_steps": cfg.max_steps,
             **agent.extra_log_params(),
         }
@@ -223,7 +225,8 @@ class PPOTrainer:
 
                     done = torch.logical_or(terminated, truncated)
                     agent.reset_on_done(hidden, done)
-                    log_prob = dist.log_prob(action)
+                    # Joint density of the factored Normal: sum over action dims.
+                    log_prob = dist.log_prob(action).sum(dim=-1, keepdim=True)
                     log_probs.append(log_prob)
                     values.append(value)
                     rewards.append(torch.unsqueeze(reward.detach().clone(), 1))
@@ -281,6 +284,7 @@ class PPOTrainer:
                     actor_flat,
                     critic_flat,
                     clip_param=cfg.clip_param,
+                    entropy_coef=cfg.entropy_coef,
                 )
 
                 logger.log_metrics(

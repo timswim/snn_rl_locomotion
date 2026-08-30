@@ -94,6 +94,7 @@ def _build_train_config(
         mini_batch_size=int(ppo.mini_batch_size),
         ppo_epochs=int(ppo.ppo_epochs),
         clip_param=float(ppo.clip_param),
+        entropy_coef=float(ppo.entropy_coef),
         max_steps=int(ppo.max_steps),
         gamma=float(ppo.gamma),
         tau=float(ppo.tau),
